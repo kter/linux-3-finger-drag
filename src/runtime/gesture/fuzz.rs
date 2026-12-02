@@ -48,6 +48,8 @@ const TOOL_BITS: [u16; 5] = [
 #[derive(Default)]
 struct ShadowClone {
     active: [bool; MAX_SLOTS],
+    /// Tracking ID per slot; 0 doubles as "none" alongside `active`.
+    ids: [i32; MAX_SLOTS],
     keys: Vec<(u16, i32)>,
     current_slot: usize,
 }
@@ -60,7 +62,22 @@ impl ShadowClone {
                     self.current_slot = (ev.value.max(0) as usize).min(MAX_SLOTS - 1);
                 }
                 (EV_ABS, ABS_MT_TRACKING_ID) => {
-                    self.active[self.current_slot] = ev.value >= 0;
+                    let s = self.current_slot;
+                    // the input core drops a value identical to the slot's
+                    // current one, so re-asserting a live ID is a no-op
+                    if self.active[s] && ev.value == self.ids[s] {
+                        continue;
+                    }
+                    // libevdev's "double tracking ID" BUG: a *different*
+                    // touch in a slot the clone still holds open
+                    assert!(
+                        !(ev.value >= 0 && self.active[s]),
+                        "double tracking ID {} in clone slot {s} (holds {})",
+                        ev.value,
+                        self.ids[s]
+                    );
+                    self.active[s] = ev.value >= 0;
+                    self.ids[s] = ev.value;
                 }
                 (EV_KEY, code) => {
                     if let Some(e) = self.keys.iter_mut().find(|e| e.0 == code) {
@@ -192,6 +209,23 @@ fn run_scenario(seed: u64, drag_end_delay_ms: u64) {
     run_scenario_with_typing(seed, drag_end_delay_ms, 0);
 }
 
+/// The real input core only emits ABS_MT_SLOT when the slot changes;
+/// drop the generator's redundant ones so the machine sees frames
+/// exactly as hardware sends them (slot-less MT events included).
+fn kernel_elide_slots(evs: Vec<Ev>, kernel_slot: &mut i32) -> Vec<Ev> {
+    evs.into_iter()
+        .filter(|ev| {
+            if ev.type_ == EV_ABS && ev.code == ABS_MT_SLOT {
+                if ev.value == *kernel_slot {
+                    return false;
+                }
+                *kernel_slot = ev.value;
+            }
+            true
+        })
+        .collect()
+}
+
 fn run_scenario_with_typing(seed: u64, drag_end_delay_ms: u64, typing_timeout_ms: u64) {
     let mut rng = Lcg(seed.wrapping_mul(0x9E3779B97F4A7C15) | 1);
     let mut m = GestureMachine::new(
@@ -211,6 +245,7 @@ fn run_scenario_with_typing(seed: u64, drag_end_delay_ms: u64, typing_timeout_ms
     let mut hand = Hand::new();
     let mut now = Instant::now();
     let mut expect_held = false;
+    let mut kernel_slot = 0i32;
 
     let apply = |outs: &[Output], shadow: &mut ShadowClone, expect_held: &mut bool, ctx: &str| {
         for o in outs {
@@ -259,7 +294,7 @@ fn run_scenario_with_typing(seed: u64, drag_end_delay_ms: u64, typing_timeout_ms
         apply(&outs, &mut shadow, &mut expect_held, "tick2");
 
         if !evs.is_empty() || rng.below(4) == 0 {
-            let mut frame = evs;
+            let mut frame = kernel_elide_slots(evs, &mut kernel_slot);
             frame.push(Ev::syn());
             let outs = m.on_frame(&frame, now);
             apply(&outs, &mut shadow, &mut expect_held, "frame");
@@ -274,11 +309,12 @@ fn run_scenario_with_typing(seed: u64, drag_end_delay_ms: u64, typing_timeout_ms
                     None => (-1, 0, 0),
                 })
                 .collect();
+            m.set_current_slot(kernel_slot);
             let outs = m.on_resync(&snapshot, now);
             apply(&outs, &mut shadow, &mut expect_held, "resync");
             // a resync may swallow tool state legitimately; re-assert
             // the hand's tool bits on the next frame like hardware would
-            let mut frame = hand.wiggle(&mut rng);
+            let mut frame = kernel_elide_slots(hand.wiggle(&mut rng), &mut kernel_slot);
             frame.push(Ev::syn());
             let outs = m.on_frame(&frame, now);
             apply(&outs, &mut shadow, &mut expect_held, "post-resync");
@@ -313,7 +349,7 @@ fn run_scenario_with_typing(seed: u64, drag_end_delay_ms: u64, typing_timeout_ms
         if evs.is_empty() {
             break;
         }
-        let mut frame = evs;
+        let mut frame = kernel_elide_slots(evs, &mut kernel_slot);
         frame.push(Ev::syn());
         now += Duration::from_millis(9);
         let outs = m.on_frame(&frame, now);
