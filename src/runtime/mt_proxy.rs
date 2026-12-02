@@ -254,6 +254,9 @@ impl MtProxy {
                     if raw.type_ == EV_SYN && raw.code == SYN_REPORT {
                         self.dropping = false;
                         let snapshot = self.slot_snapshot()?;
+                        if let Ok(info) = self.real.absolute_info(AbsoluteAxis::MultitouchSlot) {
+                            machine.set_current_slot(info.value);
+                        }
                         let outs = machine.on_resync(&snapshot, Instant::now());
                         self.apply(&outs, vtp)?;
                     }

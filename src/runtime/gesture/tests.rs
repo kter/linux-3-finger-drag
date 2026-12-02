@@ -1109,3 +1109,103 @@ fn unchanged_typing_timeout_preserves_recent_key_press() {
     sim.frame(&three_down());
     assert_relayed(&sim.tick(50), &three_down());
 }
+
+// =========================================================================
+// implicit slot (the kernel omits ABS_MT_SLOT when it hasn't changed)
+// =========================================================================
+
+/// Replays emitted events the way the clone's input core / libevdev
+/// would, and fails on a TRACKING_ID assigned to a slot that already
+/// holds one -- libevdev's "double tracking ID" BUG, after which the
+/// compositor's view of the pad is stuck until the clone is recreated.
+#[derive(Default)]
+struct SlotShadow {
+    ids: [i32; MAX_SLOTS],
+    current: usize,
+    init: bool,
+}
+
+impl SlotShadow {
+    fn feed(&mut self, evs: &[Ev]) {
+        if !self.init {
+            self.ids = [-1; MAX_SLOTS];
+            self.init = true;
+        }
+        for ev in evs {
+            if ev.type_ != EV_ABS {
+                continue;
+            }
+            match ev.code {
+                ABS_MT_SLOT => self.current = ev.value as usize,
+                ABS_MT_TRACKING_ID => {
+                    // the input core drops an unchanged value
+                    if ev.value == self.ids[self.current] {
+                        continue;
+                    }
+                    if ev.value >= 0 {
+                        assert!(
+                            self.ids[self.current] < 0,
+                            "double tracking ID {} in slot {} (holds {})",
+                            ev.value,
+                            self.current,
+                            self.ids[self.current]
+                        );
+                    }
+                    self.ids[self.current] = ev.value;
+                }
+                _ => {}
+            }
+        }
+    }
+    fn active(&self) -> Vec<usize> {
+        (0..MAX_SLOTS)
+            .filter(|&s| self.init && self.ids[s] >= 0)
+            .collect()
+    }
+}
+
+/// The live bug behind the "touchpad stuck until the service restarts"
+/// reports: a drag suppresses frames, so the clone's current slot stops
+/// following the real pad's. The real pad then sends a frame without
+/// ABS_MT_SLOT (its slot didn't change), the relayed copy lands in the
+/// clone's stale slot, and the next explicit touchdown there is a double
+/// tracking ID.
+#[test]
+fn frames_without_slot_event_after_drag_land_in_the_right_slot() {
+    let mut sim = Sim::new();
+    let mut shadow = SlotShadow::default();
+
+    // 1-finger touch settles and is relayed live: clone slot = 0
+    shadow.feed(&synth_events(&sim.frame(&down(0, 1, 100, 100))));
+    shadow.feed(&synth_events(&sim.tick(15)));
+    // grows to 3: drag; suppression releases slot 0 on the clone
+    shadow.feed(&synth_events(&sim.frame_at(
+        10,
+        &cat(&[&down(1, 2, 200, 100), &down(2, 3, 300, 100)]),
+    )));
+    shadow.feed(&synth_events(&sim.frame_at(10, &mv(0, 150, 100))));
+    // lift: slot 1 last, so the REAL pad's current slot is 1
+    shadow.feed(&synth_events(&sim.frame_at(10, &up(0))));
+    shadow.feed(&synth_events(&sim.frame_at(10, &up(2))));
+    shadow.feed(&synth_events(&sim.frame_at(10, &up(1))));
+
+    // new touch in slot 1: no ABS_MT_SLOT, since the real slot is still 1
+    let implicit = [
+        Ev::abs(ABS_MT_TRACKING_ID, 10),
+        Ev::abs(ABS_MT_POSITION_X, 400),
+        Ev::abs(ABS_MT_POSITION_Y, 400),
+    ];
+    shadow.feed(&synth_events(&sim.frame_at(100, &implicit)));
+    shadow.feed(&synth_events(&sim.tick(15)));
+    // second finger in slot 0 (explicit), then both lift
+    shadow.feed(&synth_events(&sim.frame_at(10, &down(0, 11, 500, 400))));
+    shadow.feed(&synth_events(&sim.tick(60)));
+    shadow.feed(&synth_events(&sim.frame_at(10, &up(0))));
+    shadow.feed(&synth_events(&sim.frame_at(10, &up(1))));
+
+    assert!(
+        shadow.active().is_empty(),
+        "clone left holding touches: {:?}",
+        shadow.active()
+    );
+}

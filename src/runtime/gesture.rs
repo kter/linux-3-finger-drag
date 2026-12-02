@@ -45,6 +45,12 @@ pub const ABS_MT_TRACKING_ID: u16 = 0x39;
 pub const ABS_MT_POSITION_X: u16 = 0x35;
 pub const ABS_MT_POSITION_Y: u16 = 0x36;
 
+/// Per-slot multitouch axes (ABS_MT_SLOT 0x2f .. ABS_MT_TOOL_Y 0x3d):
+/// events that apply to the device's current slot.
+pub const fn is_mt_code(code: u16) -> bool {
+    code > ABS_MT_SLOT && code <= 0x3d
+}
+
 /// Hard upper bound on tracked slots; the effective count comes from the
 /// device's ABS_MT_SLOT range at construction.
 pub const MAX_SLOTS: usize = 16;
@@ -318,6 +324,31 @@ impl GestureMachine {
     /// be fed; discard them and call [`on_resync`](Self::on_resync)
     /// with a fresh kernel snapshot instead.
     pub fn on_frame(&mut self, frame: &[Ev], now: Instant) -> Vec<Output> {
+        // 0. make the frame self-describing. The kernel omits ABS_MT_SLOT
+        // when the slot hasn't changed since its last event, so a raw
+        // frame's MT events implicitly belong to the *real* pad's current
+        // slot. The clone's current slot is whatever we last wrote to it,
+        // which drifts whenever frames are withheld (drags, swallowed
+        // taps) or synthesized (releases, resync dumps). Relaying such a
+        // frame verbatim lands it in the clone's stale slot -> "double
+        // tracking ID" in libevdev and a touch the compositor thinks is
+        // down forever. Pinning the slot explicitly costs nothing: the
+        // input core drops a repeated ABS_MT_SLOT value.
+        let needs_slot = frame
+            .iter()
+            .take_while(|ev| !(ev.type_ == EV_ABS && ev.code == ABS_MT_SLOT))
+            .any(|ev| ev.type_ == EV_ABS && is_mt_code(ev.code));
+        let pinned;
+        let frame = if needs_slot {
+            let mut f = Vec::with_capacity(frame.len() + 1);
+            f.push(Ev::abs(ABS_MT_SLOT, self.current_slot as i32));
+            f.extend_from_slice(frame);
+            pinned = f;
+            &pinned[..]
+        } else {
+            frame
+        };
+
         // 1. fold the frame's slot and key-state updates into our model
         for ev in frame {
             if ev.type_ == EV_KEY {
@@ -346,6 +377,13 @@ impl GestureMachine {
     /// Reconcile with an authoritative kernel snapshot after the kernel
     /// reported dropped events (SYN_DROPPED). Whatever the dropped
     /// events said is gone; `snapshot` is the truth now.
+    /// The real pad's current slot after a resync (EVIOCGABS on
+    /// ABS_MT_SLOT): the dropped events may have switched it, and the
+    /// next frame's slot-less events belong to it.
+    pub fn set_current_slot(&mut self, slot: i32) {
+        self.current_slot = (slot.max(0) as usize).min(self.slot_count - 1);
+    }
+
     pub fn on_resync(&mut self, snapshot: &SlotSnapshot, now: Instant) -> Vec<Output> {
         for slot in 0..MAX_SLOTS {
             self.slots[slot] = match snapshot.get(slot) {
